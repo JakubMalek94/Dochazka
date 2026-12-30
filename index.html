@@ -187,6 +187,14 @@ body{font-family:var(--font);background:var(--bg);color:var(--txt);min-height:10
 .sf-hours-btn:active{background:var(--border);}
 .sf-hours-val{font-family:var(--mono);font-size:16px;font-weight:500;color:var(--txt);min-width:42px;text-align:center;}
 
+.sf-block{position:relative;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:10px 10px 8px;margin-bottom:8px;}
+.sf-x{position:absolute;top:6px;right:6px;width:24px;height:24px;border:none;background:none;color:var(--txt3);font-size:13px;cursor:pointer;border-radius:12px;}
+.sf-add{width:100%;padding:9px;border:1px dashed var(--border);border-radius:8px;background:none;color:var(--txt2);font-size:12px;font-weight:500;cursor:pointer;font-family:var(--font);margin-bottom:6px;}
+.sf-mode{display:flex;gap:6px;margin-bottom:8px;}
+.sf-mode-btn{flex:1;padding:6px 4px;border:1px solid var(--border);border-radius:8px;background:var(--card);font-size:12px;color:var(--txt2);cursor:pointer;font-family:var(--font);}
+.sf-mode-btn.sel{background:#EFEDE6;border-color:#C8C5BC;color:#4A4A4A;font-weight:600;}
+.sf-hours-row input.sf-mini{width:78px;flex:0 0 auto;font-family:var(--mono);font-size:14px;padding:5px 8px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--txt);height:32px;}
+.sf-block .sf-hours-row{background:var(--card);margin-bottom:8px;}
 .sheet-save{width:100%;padding:13px;border-radius:var(--rs);font-size:14px;font-weight:600;cursor:pointer;font-family:var(--font);background:var(--teal);color:#fff;border:none;margin-bottom:8px;}
 .sheet-save:active{filter:brightness(.9);}
 .sheet-del{width:100%;padding:10px;border-radius:var(--rs);font-size:13px;font-weight:500;cursor:pointer;font-family:var(--font);background:none;color:var(--red);border:1px solid #F0CECE;}
@@ -392,8 +400,17 @@ let reminderOn=false, reminderHour='09', reminderMin='00';
 let vacationData={};
 
 try{
-  const s=JSON.parse(localStorage.getItem('dochazka_v3')||'{}');
+  const raw=localStorage.getItem('dochazka_v3')||'';
+  const s=JSON.parse(raw||'{}');
+  // Tichá pojistka: před první migrací uložíme kopii původních dat (nic se nemaže)
+  try{
+    if(raw&&!s.schemaVersion&&!localStorage.getItem('dochazka_v3_backup_pre_v4')){
+      localStorage.setItem('dochazka_v3_backup_pre_v4',raw);
+    }
+  }catch(e){}
   active=s.active||null; entries=s.entries||[]; notes=s.notes||[]; userName=s.userName||'';
+  // Doplnění id u starých poznámek (existující položky se nemění)
+  notes.forEach((n,i)=>{if(n&&!n.id)n.id=Date.now()+i;});
   reminderOn=s.reminderOn||false;
   reminderHour=s.reminderHour||'09';
   reminderMin=s.reminderMin||'00';
@@ -426,10 +443,34 @@ function dateLabel(n){return n.getDate()+'. '+MONTHS_LABEL[n.getMonth()];}
 function dayLabel(n){return DAYS[n.getDay()].slice(0,2);}
 
 function persist(){
-  try{localStorage.setItem('dochazka_v3',JSON.stringify({active,entries:entries.slice(0,500),notes,userName,reminderOn,reminderHour,reminderMin,vacationData}));}catch(e){}
+  try{localStorage.setItem('dochazka_v3',JSON.stringify({schemaVersion:4,active,entries,notes,userName,reminderOn,reminderHour,reminderMin,vacationData}));}catch(e){}
 }
-function persistVacation(){
-  try{localStorage.setItem('dochazka_v3',JSON.stringify({active,entries:entries.slice(0,500),notes,userName,reminderOn,reminderHour,reminderMin,vacationData}));}catch(e){}
+function persistVacation(){persist();}
+
+// ── DAY STATS (jediný výpočet dne pro kalendář i export) ──
+const LUNCH_MIN=30, LUNCH_THRESHOLD=270, NORM_MIN=480; // oběd se odečítá jen při > 4,5 h
+function segsOf(iso){
+  return entries.filter(e=>e.isoDate===iso).sort((a,b)=>(a.arrival||'').localeCompare(b.arrival||''));
+}
+function notesOf(iso){return notes.filter(n=>n.isoDate===iso);}
+function noteHours(n){return n.exemptedHours||(n.type==='vacation'?8:0);}
+function fmtH(h){return String(Math.round(h*100)/100).replace('.',',')+'h';}
+function dayStats(iso){
+  const [y,m,d]=iso.split('-').map(Number);
+  const dow=new Date(y,m-1,d).getDay();
+  const mmdd=String(m).padStart(2,'0')+'-'+String(d).padStart(2,'0');
+  const nonWorking=dow===0||dow===6||getCzechHolidays(y).has(mmdd);
+  const segs=segsOf(iso), ns=notesOf(iso);
+  let gross=0;
+  const locMin={office:0,home:0};
+  segs.forEach(e=>{const mm=calcMin(e.arrival,e.departure);if(mm>0){gross+=mm;locMin[e.loc==='office'?'office':'home']+=mm;}});
+  const lunch=gross>LUNCH_THRESHOLD?LUNCH_MIN:0;
+  const netto=Math.max(0,gross-lunch);
+  let exempt=0;
+  ns.forEach(n=>{exempt+=Math.round(noteHours(n)*60);});
+  const hasData=gross>0||exempt>0;
+  const overtime=(!nonWorking&&hasData)?(netto+exempt-NORM_MIN):null;
+  return {segs,notes:ns,gross,lunch,netto,exempt,locMin,hasData,overtime,nonWorking};
 }
 
 // ── TABS ──
@@ -640,47 +681,15 @@ function renderCalendar(){
   const startOffset=(firstDow+6)%7;
   const today=toIso(new Date());
 
-  // build quick lookup maps
-  const entryMap={};
-  entries.forEach(e=>{if(e.isoDate)entryMap[e.isoDate]=e;});
-  const noteMap={};
-  notes.forEach(n=>{if(n.isoDate)noteMap[n.isoDate]=n;});
-
-  // month stats
-  let totalMins=0,officeDays=0,homeDays=0;
-  entries.forEach(e=>{
-    if(!e.isoDate)return;
-    const[y,m]=e.isoDate.split('-').map(Number);
-    if(y===calYear&&m-1===calMonth){
-      totalMins+=calcMin(e.arrival,e.departure);
-      if(e.loc==='office')officeDays++;else homeDays++;
-    }
-  });
-
-  // overtime for the displayed month (same logic as export: netto - 30min lunch, vacation/sick = neutral 8h netto)
-  let monthOvertimeMins=0;
-  {
-    const daysInMonthCalc=new Date(calYear,calMonth+1,0).getDate();
-    for(let dd=1;dd<=daysInMonthCalc;dd++){
-      const isoCalc=calYear+'-'+(calMonth+1).toString().padStart(2,'0')+'-'+dd.toString().padStart(2,'0');
-      const dowCalc=new Date(calYear,calMonth,dd).getDay();
-      const isWeCalc=dowCalc===0||dowCalc===6;
-      const mmddCalc=(calMonth+1).toString().padStart(2,'0')+'-'+dd.toString().padStart(2,'0');
-      const isHolidayCalc=holidays.has(mmddCalc);
-      const entryCalc=entryMap[isoCalc];
-      const noteCalc=noteMap[isoCalc];
-      if(isWeCalc||isHolidayCalc) continue; // weekends/holidays don't count toward overtime
-      const workMinsCalc=entryCalc?calcMin(entryCalc.arrival,entryCalc.departure):0;
-      const nettoMinsCalc=workMinsCalc>0?Math.max(0,workMinsCalc-30):0;
-      if(noteCalc&&noteCalc.type==='vacation'){
-        continue; // vacation always neutral, skip entirely
-      }
-      const exemptedMinsCalc=noteCalc?(noteCalc.exemptedHours||0)*60:0;
-      const effectiveMinsCalc=nettoMinsCalc+exemptedMinsCalc;
-      if(effectiveMinsCalc>0||exemptedMinsCalc>0){
-        monthOvertimeMins+=(effectiveMinsCalc-480);
-      }
-    }
+  // month stats (jeden výpočet dne — dayStats)
+  let totalMins=0,officeDays=0,homeDays=0,monthOvertimeMins=0;
+  for(let dd=1;dd<=daysInMonth;dd++){
+    const isoS=calYear+'-'+(calMonth+1).toString().padStart(2,'0')+'-'+dd.toString().padStart(2,'0');
+    const ds=dayStats(isoS);
+    totalMins+=ds.gross;
+    if(ds.locMin.office>0)officeDays++;
+    if(ds.locMin.home>0)homeDays++;
+    if(ds.overtime!==null)monthOvertimeMins+=ds.overtime;
   }
 
   // year tabs — show prev/current/next year + any years with entries
@@ -723,12 +732,19 @@ function renderCalendar(){
     const isWe=dow===0||dow===6;
     const mmdd=(calMonth+1).toString().padStart(2,'0')+'-'+d.toString().padStart(2,'0');
     const isHoliday=holidays.has(mmdd);
-    const entry=entryMap[iso];
-    const note=noteMap[iso];
+    const ds=dayStats(iso);
+    const segsD=ds.segs.filter(e=>calcMin(e.arrival,e.departure)>0);
+    const entry=segsD.length>0;
+    const note=ds.notes.length>0;
     const isToday=iso===today;
 
-    const noteLabelsCal={vacation:'Dovolená',sick:'Nemoc',doctor:'Lékař',trip:'Služební cesta',third:'Třetí strana',custom:''};
+    const noteLabelsCal={vacation:'Dovolená',sick:'Nemoc',doctor:'Lékař',trip:'Služební cesta',third:'Třetí strana',custom:'Vlastní'};
     const noteIconsCal={vacation:'🏖',sick:'🤒',doctor:'🏥',trip:'✈️',third:'🤝',custom:'📝'};
+
+    // převažující místo (podle minut)
+    const dominant=ds.locMin.office>=ds.locMin.home?'office':'home';
+    const mixedLoc=ds.locMin.office>0&&ds.locMin.home>0;
+    const GOLD='#FDF0C0',TEAL='#C8EDEF',GRAY='#EFEDE6';
 
     let cls='cal-day';
     let styleAttr='';
@@ -736,16 +752,18 @@ function renderCalendar(){
     if(isHoliday) cls+=' holiday';
 
     if(entry&&note){
-      // Mixed day: work + absence — diagonal split background by ratio
-      const workMins=calcMin(entry.arrival,entry.departure);
-      const absMins=(note.exemptedHours||0)*60;
-      const totalMins=Math.max(workMins+absMins,1);
-      const pct=Math.round((workMins/totalMins)*100);
-      const workColor=entry.loc==='office'?'#FDF0C0':'#C8EDEF';
-      cls+=(entry.loc==='office'?' has-mixed-office':' has-mixed-home');
-      styleAttr=' style="background:linear-gradient(135deg, '+workColor+' 0%, '+workColor+' '+pct+'%, #EFEDE6 '+pct+'%, #EFEDE6 100%);"';
+      // práce + absence — úhlopříčné dělení podle poměru hodin
+      const total=Math.max(ds.gross+ds.exempt,1);
+      const pct=Math.round((ds.gross/total)*100);
+      const workColor=dominant==='office'?GOLD:TEAL;
+      cls+=(dominant==='office'?' has-mixed-office':' has-mixed-home');
+      styleAttr=' style="background:linear-gradient(135deg, '+workColor+' 0%, '+workColor+' '+pct+'%, '+GRAY+' '+pct+'%, '+GRAY+' 100%);"';
+    } else if(entry&&mixedLoc){
+      const pct=Math.round((ds.locMin.office/(ds.locMin.office+ds.locMin.home))*100);
+      cls+=' has-entry-office';
+      styleAttr=' style="background:linear-gradient(135deg, '+GOLD+' 0%, '+GOLD+' '+pct+'%, '+TEAL+' '+pct+'%, '+TEAL+' 100%);"';
     } else if(entry){
-      cls+=(entry.loc==='office'?' has-entry-office':' has-entry-home');
+      cls+=(dominant==='office'?' has-entry-office':' has-entry-home');
     } else if(note){
       cls+=' has-note';
     }
@@ -754,16 +772,16 @@ function renderCalendar(){
     html+='<div class="'+cls+'"'+styleAttr+' onclick="openDay(\''+iso+'\')">';
     html+='<div class="cd-num">'+d+'</div>';
     if(entry){
-      html+='<div class="cd-time">'+entry.arrival+'–'+entry.departure+'</div>';
-      if(!note){
-        const mins=calcMin(entry.arrival,entry.departure);
-        if(mins>0)html+='<div class="cd-dur">'+fmtDur(mins)+'</div>';
-      }
+      html+='<div class="cd-time">'+segsD[0].arrival+'–'+segsD[segsD.length-1].departure+'</div>';
+      if(!note&&ds.gross>0)html+='<div class="cd-dur">'+fmtDur(ds.gross)+(segsD.length>1?' ('+segsD.length+'×)':'')+'</div>';
     }
     if(note){
-      const lbl=noteLabelsCal[note.type]||'Pozn.';
-      const hrs=note.exemptedHours?' '+note.exemptedHours+'h':'';
-      html+='<div class="cd-note">'+(noteIconsCal[note.type]||'📝')+' '+lbl+hrs+'</div>';
+      const n0=ds.notes[0];
+      const lbl=(n0.type==='custom'&&n0.text)?n0.text:(noteLabelsCal[n0.type]||'Pozn.');
+      const h0=noteHours(n0);
+      const hrs=h0?' '+fmtH(h0):'';
+      const more=ds.notes.length>1?' +'+(ds.notes.length-1):'';
+      html+='<div class="cd-note">'+(noteIconsCal[n0.type]||'📝')+' '+lbl+hrs+more+'</div>';
     }
     if(isHoliday&&!entry&&!note){
       const hname=HOLIDAY_NAMES[mmdd]||'Svátek';
@@ -865,20 +883,25 @@ function calNextMonth(){calMonth++;if(calMonth>11){calMonth=0;calYear++;}renderC
 
 // ── DAY SHEET ──
 let sheetIso=null;
+let draft=null; // {segs:[{id,arr,dep,loc}], notes:[{id,type,text,mode,hours,from,to}]}
 const NOTE_TYPES=[
   {k:'vacation', l:'🏖 Dovolená',    defaultHours:8},
   {k:'sick',     l:'🤒 Nemoc',       defaultHours:8},
   {k:'doctor',   l:'🏥 Lékař',       defaultHours:0},
   {k:'trip',     l:'✈️ Služební cesta', defaultHours:0},
   {k:'third',    l:'🤝 Třetí strana', defaultHours:0},
-  {k:'custom',   l:'📝 Vlastní',     defaultHours:0},
+  {k:'custom',   l:'📝 Vlastní',        defaultHours:0},
 ];
+function escHtml(t){return String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+let _uid=0;function uid(){return Date.now()*100+(_uid++%100);}
 
 function openDay(iso){
   sheetIso=iso;
-  const note=notes.find(n=>n.isoDate===iso);
-  _selectedNoteType=note?note.type:'';
-  _exemptedHours=note?note.exemptedHours||0:0;
+  const segs=segsOf(iso).map(e=>({id:e.id,arr:e.arrival||'',dep:e.departure||'',loc:e.loc==='home'?'home':'office'}));
+  if(!segs.length)segs.push({id:uid(),arr:'',dep:'',loc:'office'});
+  const ns=notesOf(iso).map(n=>({id:n.id||uid(),type:n.type||'',text:n.text||'',
+    mode:(n.from&&n.to)?'range':'hours',hours:n.exemptedHours||0,from:n.from||'',to:n.to||''}));
+  draft={segs,notes:ns};
   renderSheet();
   document.getElementById('sheet-overlay').classList.add('open');
   document.getElementById('day-sheet').classList.add('open');
@@ -886,245 +909,247 @@ function openDay(iso){
 function closeSheet(){
   document.getElementById('sheet-overlay').classList.remove('open');
   document.getElementById('day-sheet').classList.remove('open');
-  sheetIso=null;
+  sheetIso=null;draft=null;
+}
+
+// přenese hodnoty z polí do draftu (před překreslením)
+function syncDraft(){
+  if(!draft)return;
+  draft.segs.forEach((sg,i)=>{
+    const a=document.getElementById('sg-arr-'+i),d=document.getElementById('sg-dep-'+i);
+    if(a)sg.arr=a.value;if(d)sg.dep=d.value;
+  });
+  draft.notes.forEach((n,i)=>{
+    const t=document.getElementById('nt-text-'+i);if(t)n.text=t.value;
+    const f=document.getElementById('nt-from-'+i),to=document.getElementById('nt-to-'+i);
+    if(f)n.from=f.value;if(to)n.to=to.value;
+  });
+}
+function rangeHours(from,to){
+  const m=calcMin(from,to);
+  return m>0?Math.round(m/60*100)/100:0;
 }
 
 function renderSheet(){
-  if(!sheetIso)return;
+  if(!sheetIso||!draft)return;
   const dt=isoToDate(sheetIso);
   const dow=dt.getDay();
   const isWe=dow===0||dow===6;
   const [y,m,d]=sheetIso.split('-').map(Number);
   const mmdd=(m).toString().padStart(2,'0')+'-'+d.toString().padStart(2,'0');
-  const holidays=getCzechHolidays(y);
-  const isHoliday=holidays.has(mmdd);
+  const isHoliday=getCzechHolidays(y).has(mmdd);
   const hname=HOLIDAY_NAMES[mmdd]||'Svátek';
-
-  const entry=entries.find(e=>e.isoDate===sheetIso);
-  const note=notes.find(n=>n.isoDate===sheetIso);
-  const currentLoc=entry?entry.loc:'office';
-  const currentNoteType=note?note.type:'';
-
   const dayName=DAYS[dow]+' '+d+'. '+MONTHS_LABEL[m-1]+' '+y;
-  let subLine=isHoliday?hname:(isWe?'Víkend':'');
+  const subLine=isHoliday?hname:(isWe?'Víkend':'');
 
   let html='<div class="sheet-title">'+dayName+'</div>';
   if(subLine) html+='<div class="sheet-sub'+(isHoliday?' holiday':'')+'">'+(isHoliday?'🎉 ':'')+subLine+'</div>';
   else html+='<div style="margin-bottom:16px"></div>';
 
-  // work times
+  // ── pracovní úseky ──
   html+='<div class="sf-label">Pracovní doba</div>';
-  html+='<div class="sf-row"><label>Příchod</label><input type="text" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="time24" id="sf-arr" value="'+(entry?entry.arrival:'')+'" oninput="onTimeMaskInput(this);updateSheetDur()"></div>';
-  html+='<div class="sf-row"><label>Odchod</label><input type="text" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="time24" id="sf-dep" value="'+(entry?entry.departure:'')+'" oninput="onTimeMaskInput(this);updateSheetDur()"></div>';
-  const mins=entry?calcMin(entry.arrival,entry.departure):0;
-  html+='<div class="sf-dur" id="sf-dur">'+(mins>0?'Odpracováno: '+fmtDurLong(mins):'')+'</div>';
-
-  // location
-  html+='<div class="sf-loc-row">';
-  html+='<button class="sf-loc-btn'+(currentLoc==='office'?' sel':'')+'" id="sfloc-office" onclick="sheetSetLoc(\'office\')">🏢 Kancelář</button>';
-  html+='<button class="sf-loc-btn'+(currentLoc==='home'?' sel':'')+'" id="sfloc-home" onclick="sheetSetLoc(\'home\')">🏠 Homeoffice</button>';
-  html+='</div>';
-
-  // absence note
-  const currentExempted = note ? (note.exemptedHours||0) : 0;
-  html+='<div class="sf-label">Absence / poznámka</div>';
-  html+='<div class="sf-note-chips">';
-  NOTE_TYPES.forEach(nt=>{
-    html+='<button class="sf-chip'+(currentNoteType===nt.k?' sel':'')+'" onclick="sheetToggleNote(\''+nt.k+'\')">'+nt.l+'</button>';
+  draft.segs.forEach((sg,i)=>{
+    html+='<div class="sf-block">';
+    if(draft.segs.length>1) html+='<button class="sf-x" onclick="removeSeg('+i+')" aria-label="Odebrat úsek">✕</button>';
+    html+='<div class="sf-row"><label>Příchod</label><input type="text" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="time24" id="sg-arr-'+i+'" value="'+escHtml(sg.arr)+'" oninput="onTimeMaskInput(this);updateSheetDur()"></div>';
+    html+='<div class="sf-row"><label>Odchod</label><input type="text" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="time24" id="sg-dep-'+i+'" value="'+escHtml(sg.dep)+'" oninput="onTimeMaskInput(this);updateSheetDur()"></div>';
+    html+='<div class="sf-loc-row" style="margin-bottom:4px">';
+    html+='<button class="sf-loc-btn'+(sg.loc==='office'?' sel':'')+'" onclick="setSegLoc('+i+',\'office\')">🏢 Kancelář</button>';
+    html+='<button class="sf-loc-btn'+(sg.loc==='home'?' sel':'')+'" onclick="setSegLoc('+i+',\'home\')">🏠 Homeoffice</button>';
+    html+='</div></div>';
   });
-  html+='</div>';
-  // Exempted hours control (shown when note type selected)
-  const showHours=!!currentNoteType;
-  html+='<div class="sf-hours-row" id="sf-hours-row" style="'+(showHours?'':'display:none')+'">';
-  html+='<span class="sf-hours-label">Omluvené hodiny</span>';
-  html+='<div class="sf-hours-ctrl">';
-  html+='<button class="sf-hours-btn" onclick="changeHours(-0.5)">−</button>';
-  html+='<span class="sf-hours-val" id="sf-hours-val">'+(currentExempted||0)+'h</span>';
-  html+='<button class="sf-hours-btn" onclick="changeHours(0.5)">+</button>';
-  html+='</div></div>';
-  html+='<textarea class="sf-note-input" id="sf-note-text" rows="2" placeholder="Vlastní poznámka…">'+(note?note.text||'':'')+'</textarea>';
+  html+='<div class="sf-dur" id="sf-dur"></div>';
+  html+='<button class="sf-add" onclick="addSeg()">＋ Další úsek (např. přesun z kanceláře na home)</button>';
+
+  // ── absence / poznámky ──
+  html+='<div class="sf-label" style="margin-top:14px">Absence / poznámka</div>';
+  draft.notes.forEach((n,i)=>{
+    html+='<div class="sf-block">';
+    html+='<button class="sf-x" onclick="removeNote('+i+')" aria-label="Odebrat">✕</button>';
+    html+='<div class="sf-note-chips">';
+    NOTE_TYPES.forEach(nt=>{
+      html+='<button class="sf-chip'+(n.type===nt.k?' sel':'')+'" onclick="setNoteType('+i+',\''+nt.k+'\')">'+nt.l+'</button>';
+    });
+    html+='</div>';
+    html+='<div class="sf-mode">';
+    html+='<button class="sf-mode-btn'+(n.mode==='hours'?' sel':'')+'" onclick="setNoteMode('+i+',\'hours\')">Počet hodin</button>';
+    html+='<button class="sf-mode-btn'+(n.mode==='range'?' sel':'')+'" onclick="setNoteMode('+i+',\'range\')">Od – do</button>';
+    html+='</div>';
+    if(n.mode==='hours'){
+      html+='<div class="sf-hours-row"><span class="sf-hours-label">Omluvené hodiny</span><div class="sf-hours-ctrl">';
+      html+='<button class="sf-hours-btn" onclick="changeNoteHours('+i+',-0.5)">−</button>';
+      html+='<span class="sf-hours-val" id="nt-hval-'+i+'">'+fmtH(n.hours||0)+'</span>';
+      html+='<button class="sf-hours-btn" onclick="changeNoteHours('+i+',0.5)">+</button>';
+      html+='</div></div>';
+    } else {
+      html+='<div class="sf-hours-row"><span class="sf-hours-label">Od</span>';
+      html+='<input type="text" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="time24 sf-mini" id="nt-from-'+i+'" value="'+escHtml(n.from)+'" oninput="onTimeMaskInput(this);updateNoteRange('+i+')">';
+      html+='<span class="sf-hours-label" style="flex:0">Do</span>';
+      html+='<input type="text" inputmode="numeric" maxlength="5" placeholder="HH:MM" class="time24 sf-mini" id="nt-to-'+i+'" value="'+escHtml(n.to)+'" oninput="onTimeMaskInput(this);updateNoteRange('+i+')">';
+      html+='</div><div class="sf-dur" id="nt-rdur-'+i+'"></div>';
+    }
+    html+='<textarea class="sf-note-input" id="nt-text-'+i+'" rows="2" style="margin-bottom:0" placeholder="'+(n.type==='custom'||n.type==='third'?'Název / na čem jsi pracoval (např. práce pro IT oddělení)…':'Vlastní poznámka…')+'">'+escHtml(n.text)+'</textarea>';
+    html+='</div>';
+  });
+  html+='<button class="sf-add" onclick="addNote()">＋ Přidat absenci / poznámku</button>';
 
   html+='<button class="sheet-save" onclick="saveDay()">Uložit</button>';
-  if(entry||note) html+='<button class="sheet-del" onclick="deleteDay()">Smazat záznam</button>';
+  if(entries.some(e=>e.isoDate===sheetIso)||notes.some(n=>n.isoDate===sheetIso)) html+='<button class="sheet-del" onclick="deleteDay()">Smazat záznam</button>';
 
   document.getElementById('sheet-content').innerHTML=html;
+  updateSheetDur();
+  draft.notes.forEach((n,i)=>{if(n.mode==='range')updateNoteRange(i);});
 }
 
 function updateSheetDur(){
-  const a=document.getElementById('sf-arr').value;
-  const d=document.getElementById('sf-dep').value;
   const el=document.getElementById('sf-dur');
-  if(el&&a&&d){const m=calcMin(a,d);el.textContent=m>0?'Odpracováno: '+fmtDurLong(m):'';}
-}
-
-function sheetSetLoc(loc){
-  document.getElementById('sfloc-office').className='sf-loc-btn'+(loc==='office'?' sel':'');
-  document.getElementById('sfloc-home').className='sf-loc-btn'+(loc==='home'?' sel':'');
-}
-
-function sheetToggleNote(type){
-  const chips=document.querySelectorAll('.sf-chip');
-  chips.forEach(c=>{
-    const isThis=c.textContent.includes(NOTE_TYPES.find(n=>n.k===type).l.replace(/./,'').trim());
-    // toggle by checking onclick attr
+  if(!el||!draft)return;
+  let gross=0;
+  draft.segs.forEach((sg,i)=>{
+    const a=document.getElementById('sg-arr-'+i),d=document.getElementById('sg-dep-'+i);
+    const mm=calcMin(a?a.value:sg.arr,d?d.value:sg.dep);
+    if(mm>0)gross+=mm;
   });
-  NOTE_TYPES.forEach(nt=>{
-    const btn=document.querySelector('.sf-chip[onclick="sheetToggleNote(\''+nt.k+'\')"]');
-    if(btn) btn.className='sf-chip'+(nt.k===type&&!btn.classList.contains('sel')?' sel':'');
-  });
-  // re-render chips toggling
-  renderSheetChips(type);
+  if(gross>0){
+    const lunch=gross>LUNCH_THRESHOLD?LUNCH_MIN:0;
+    el.textContent='Odpracováno: '+fmtDurLong(gross)+(lunch?'  ·  netto '+fmtDurLong(gross-lunch):'  ·  bez odpočtu oběda');
+  } else el.textContent='';
+}
+function updateNoteRange(i){
+  const f=document.getElementById('nt-from-'+i),t=document.getElementById('nt-to-'+i),el=document.getElementById('nt-rdur-'+i);
+  if(!f||!t||!el)return;
+  const h=rangeHours(f.value,t.value);
+  el.textContent=h>0?'= '+fmtH(h):'';
 }
 
-let _selectedNoteType='';
-function renderSheetChips(toggle){
-  if(_selectedNoteType===toggle) _selectedNoteType='';
-  else _selectedNoteType=toggle;
-  NOTE_TYPES.forEach(nt=>{
-    const btn=document.querySelector('.sf-chip[onclick="sheetToggleNote(\''+nt.k+'\')"]');
-    if(btn) btn.className='sf-chip'+(_selectedNoteType===nt.k?' sel':'');
-  });
-  // Show/hide hours row and set default
-  const row=document.getElementById('sf-hours-row');
-  if(row){
-    if(_selectedNoteType){
-      row.style.display='flex';
-      // Set default hours if currently 0
-      const valEl=document.getElementById('sf-hours-val');
-      if(valEl&&valEl.textContent==='0h'){
-        const nt=NOTE_TYPES.find(n=>n.k===_selectedNoteType);
-        if(nt&&nt.defaultHours>0){
-          _exemptedHours=nt.defaultHours;
-          valEl.textContent=_exemptedHours+'h';
-        }
-      }
-    } else {
-      row.style.display='none';
-    }
-  }
+function addSeg(){
+  syncDraft();
+  const last=draft.segs[draft.segs.length-1];
+  draft.segs.push({id:uid(),arr:'',dep:'',loc:last&&last.loc==='office'?'home':'office'});
+  renderSheet();
 }
-
-let _exemptedHours=0;
-function changeHours(delta){
-  _exemptedHours=Math.max(0,Math.min(24,(_exemptedHours||0)+delta));
-  const el=document.getElementById('sf-hours-val');
-  if(el) el.textContent=_exemptedHours+'h';
+function removeSeg(i){syncDraft();draft.segs.splice(i,1);if(!draft.segs.length)draft.segs.push({id:uid(),arr:'',dep:'',loc:'office'});renderSheet();}
+function setSegLoc(i,loc){syncDraft();draft.segs[i].loc=loc;renderSheet();}
+function addNote(){syncDraft();draft.notes.push({id:uid(),type:'',text:'',mode:'hours',hours:0,from:'',to:''});renderSheet();}
+function removeNote(i){syncDraft();draft.notes.splice(i,1);renderSheet();}
+function setNoteType(i,k){
+  syncDraft();
+  const n=draft.notes[i];
+  n.type=(n.type===k)?'':k;
+  const nt=NOTE_TYPES.find(x=>x.k===n.type);
+  if(nt&&nt.defaultHours>0&&!n.hours&&n.mode==='hours')n.hours=nt.defaultHours;
+  renderSheet();
+}
+function setNoteMode(i,mode){syncDraft();draft.notes[i].mode=mode;renderSheet();}
+function changeNoteHours(i,delta){
+  const n=draft.notes[i];
+  n.hours=Math.max(0,Math.min(24,(n.hours||0)+delta));
+  const el=document.getElementById('nt-hval-'+i);if(el)el.textContent=fmtH(n.hours);
 }
 
 function saveDay(){
-  const arr=normalizeTime24(document.getElementById('sf-arr').value);
-  const dep=normalizeTime24(document.getElementById('sf-dep').value);
-  const loc=document.getElementById('sfloc-office').classList.contains('sel')?'office':'home';
-  const noteText=document.getElementById('sf-note-text').value.trim();
-  const noteType=_selectedNoteType||notes.find(n=>n.isoDate===sheetIso)?.type||'';
-
-  // Warn if only one time field is filled
-  if((arr&&!dep)||(!arr&&dep)){
-    toast('Zkontroluj čas — chybí příchod nebo odchod (formát HH:MM).');
-    return;
+  syncDraft();
+  // ── úseky ──
+  const segs=[];
+  for(const sg of draft.segs){
+    const arr=normalizeTime24(sg.arr),dep=normalizeTime24(sg.dep);
+    if(!arr&&!dep){
+      if((sg.arr||'').trim()||(sg.dep||'').trim()){toast('Zkontroluj čas (formát HH:MM).');return;}
+      continue;
+    }
+    if(!arr||!dep){toast('Zkontroluj čas — chybí příchod nebo odchod (formát HH:MM).');return;}
+    if(calcMin(arr,dep)<=0){toast('Odchod musí být po příchodu!');return;}
+    segs.push({id:sg.id,arr,dep,loc:sg.loc});
   }
-
-  // save/update work entry
-  if(arr&&dep){
-    const diff=calcMin(arr,dep);
-    if(diff<=0){toast('Odchod musí být po příchodu!');return;}
-    const lbl=isoToLabel(sheetIso);
-    const existing=entries.findIndex(e=>e.isoDate===sheetIso);
-    const rec={id:existing>=0?entries[existing].id:Date.now(),isoDate:sheetIso,date:lbl.date,day:lbl.day,arrival:arr,departure:dep,dur:fmtDur(diff),loc};
-    if(existing>=0) entries[existing]=rec; else entries.unshift(rec);
-  } else {
-    // both empty — remove entry if times cleared intentionally
-    entries=entries.filter(e=>e.isoDate!==sheetIso);
+  segs.sort((a,b)=>a.arr.localeCompare(b.arr));
+  for(let i=1;i<segs.length;i++){
+    if(segs[i].arr<segs[i-1].dep){toast('Úseky se překrývají — zkontroluj časy.');return;}
   }
-
-  // save/update note
-  if(noteType||noteText||_exemptedHours>0){
-    const ni=notes.findIndex(n=>n.isoDate===sheetIso);
-    const rec={isoDate:sheetIso,type:noteType||'custom',text:noteText,exemptedHours:_exemptedHours};
-    if(ni>=0) notes[ni]=rec; else notes.push(rec);
-  } else {
-    notes=notes.filter(n=>n.isoDate!==sheetIso);
+  // ── absence / poznámky ──
+  const outNotes=[];
+  for(const n of draft.notes){
+    const text=(n.text||'').trim();
+    let hours=0,from='',to='';
+    if(n.mode==='range'){
+      from=normalizeTime24(n.from);to=normalizeTime24(n.to);
+      if(!from&&!to){/* prázdný rozsah */}
+      else if(!from||!to||calcMin(from,to)<=0){toast('Absence: zkontroluj čas „od – do“.');return;}
+      else hours=rangeHours(from,to);
+    } else hours=n.hours||0;
+    if(!n.type&&!text&&!(hours>0))continue;
+    const rec={id:n.id||uid(),isoDate:sheetIso,type:n.type||'custom',text,exemptedHours:hours};
+    if(from&&to){rec.from=from;rec.to=to;}
+    outNotes.push(rec);
   }
-
-  _selectedNoteType='';_exemptedHours=0;
+  // ── uložení: nahradí záznamy tohoto dne ──
+  const lbl=isoToLabel(sheetIso);
+  entries=entries.filter(e=>e.isoDate!==sheetIso);
+  segs.slice().reverse().forEach(sg=>{
+    entries.unshift({id:sg.id||uid(),isoDate:sheetIso,date:lbl.date,day:lbl.day,arrival:sg.arr,departure:sg.dep,dur:fmtDur(calcMin(sg.arr,sg.dep)),loc:sg.loc});
+  });
+  notes=notes.filter(n=>n.isoDate!==sheetIso).concat(outNotes);
   persist();closeSheet();renderCalendar();toast('Uloženo ✓');
 }
 
 function deleteDay(){
   entries=entries.filter(e=>e.isoDate!==sheetIso);
   notes=notes.filter(n=>n.isoDate!==sheetIso);
-  _selectedNoteType='';
   persist();closeSheet();renderCalendar();toast('Smazáno');
 }
 
 
 // ── XLSX EXPORT ──
+const EXPORT_NOTE_LABELS={vacation:'Dovolená',sick:'Nemoc',doctor:'Lékař',trip:'Služební cesta',third:'Práce pro třetí stranu',custom:'Vlastní'};
+function noteExportText(n){
+  const own=n.type==='custom'&&n.text;
+  const lbl=own?n.text:(EXPORT_NOTE_LABELS[n.type]||'Vlastní');
+  const h=noteHours(n);
+  let when='';
+  if(n.from&&n.to) when=' '+n.from+'–'+n.to+(h?' ('+fmtH(h)+')':'');
+  else if(h) when=' '+fmtH(h);
+  const txt=(n.text&&!own)?' – '+n.text:'';
+  return lbl+when+txt;
+}
 function buildMonthData(year, month){
   const holidays = getCzechHolidays(year);
   const daysInMonth = new Date(year, month+1, 0).getDate();
-  const entryMap = {};
-  entries.forEach(e=>{ if(e.isoDate) entryMap[e.isoDate]=e; });
-  const noteMap = {};
-  notes.forEach(n=>{ if(n.isoDate) noteMap[n.isoDate]=n; });
-
   const rows = [];
   let totalMins = 0;
 
   for(let d=1; d<=daysInMonth; d++){
     const iso = year+'-'+(month+1).toString().padStart(2,'0')+'-'+d.toString().padStart(2,'0');
-    const dt = new Date(year, month, d);
-    const dow = dt.getDay();
+    const dow = new Date(year, month, d).getDay();
     const isWe = dow===0||dow===6;
     const mmdd = (month+1).toString().padStart(2,'0')+'-'+d.toString().padStart(2,'0');
     const isHoliday = holidays.has(mmdd);
-    const entry = entryMap[iso];
-    const note = noteMap[iso];
     const dayName = DAYS[dow];
-    const mins = entry ? calcMin(entry.arrival, entry.departure) : 0;
-    if(mins>0) totalMins+=mins;
+    const ds = dayStats(iso);
+    const segs = ds.segs.filter(e=>calcMin(e.arrival,e.departure)>0);
+    totalMins += ds.gross;
 
     const hname = HOLIDAY_NAMES[mmdd]||'';
-    const noteLabels={vacation:'Dovolená',sick:'Nemoc',doctor:'Lékař',trip:'Služební cesta',third:'Práce pro třetí stranu',custom:''};
-    let poznamka = '';
-    let exemptedHours = 0;
-    if(note){
-      const lbl=noteLabels[note.type]||'';
-      const hrs=note.exemptedHours>0?' '+note.exemptedHours+'h':'';
-      const txt=note.text?' – '+note.text:'';
-      poznamka=lbl+hrs+txt;
-      exemptedHours=note.exemptedHours||0;
-    } else if(isHoliday) poznamka = hname;
+    let poznamka = ds.notes.map(noteExportText).join('; ');
+    if(!poznamka&&isHoliday) poznamka = hname;
 
-    const nettoMins = mins>0 ? Math.max(0, mins-30) : 0;
-    // Effective mins for overtime: netto + exempted (in mins), capped per day
-    const exemptedMins = exemptedHours*60;
-    const effectiveMins = nettoMins + exemptedMins;
-    // Overtime: effective - 8h (480 min). Vacation = neutral (0)
-    let overtimeMins = 0;
-    if(note&&note.type==='vacation'){
-      overtimeMins = 0; // always neutral
-    } else if(!isWe&&!isHoliday){
-      // Only count overtime on working days
-      if(effectiveMins>0||exemptedMins>0){
-        overtimeMins = effectiveMins - 480;
-      }
-    }
+    const locs=[];
+    segs.forEach(e=>{const l=e.loc==='office'?'Kancelář':'Homeoffice';if(!locs.includes(l))locs.push(l);});
+    const exemptedHours = ds.exempt/60;
 
     rows.push({
       iso, d, dayName, isWe, isHoliday,
       datum: d+'. '+(month+1)+'. '+year,
       den: dayName,
-      prichod: entry ? entry.arrival : '',
-      odchod: entry ? entry.departure : '',
-      odpracovano: mins>0 ? fmtDurLong(mins) : '',
-      odpracovanoMins: mins,
-      netto: nettoMins>0 ? fmtDurLong(nettoMins) : '',
-      nettoMins,
+      prichod: segs.map(e=>e.arrival).join(' / '),
+      odchod: segs.map(e=>e.departure).join(' / '),
+      odpracovano: ds.gross>0 ? fmtDurLong(ds.gross) : '',
+      odpracovanoMins: ds.gross,
+      netto: ds.netto>0 ? fmtDurLong(ds.netto) : '',
+      nettoMins: ds.netto,
       exemptedHours,
-      exemptedStr: exemptedHours>0 ? exemptedHours+'h' : '',
-      overtimeMins,
-      overtimeStr: (!isWe&&!isHoliday&&(effectiveMins>0||exemptedMins>0)) ? fmtOvertime(overtimeMins) : '',
-      misto: entry ? (entry.loc==='office'?'Kancelář':'Homeoffice') : '',
+      exemptedStr: exemptedHours>0 ? fmtH(exemptedHours) : '',
+      overtimeMins: ds.overtime||0,
+      overtimeStr: ds.overtime!==null ? fmtOvertime(ds.overtime) : '',
+      misto: locs.join(' / '),
       poznamka
     });
   }
@@ -1240,20 +1265,8 @@ function buildWorksheet(year, month){
   wsData.push(['SOUČET MĚSÍCE','','','',fmtDurLong(totalMins),fmtDurLong(totalNetto),'',fmtOvertime(totalOvertime),'','']);
   wsData.push(['KUMULATIVNÍ PŘESČASY YTD','','','','','','',fmtOvertime(ytdOvertime),'','']);
 
-  if(!wsData||wsData.length===0){console.error('wsData empty for',year,month);return XLSX.utils.aoa_to_sheet([[]]);}
-  const ws = XLSX.utils.aoa_to_sheet(wsData);
-
-  // Merges: title + subtitle
-  ws['!merges'] = [
-    {s:{r:0,c:0},e:{r:0,c:9}},
-    {s:{r:1,c:0},e:{r:1,c:9}}
-  ];
-
-  // Title and subtitle styles applied in applySheetStyles
-
-  // Apply row styles (header is now row 4 = Excel row index 3+1=4)
-  // Dynamic column widths based on content
-  const colDefs = [14,10,9,9,14,14,10,12,13,30]; // default widths
+  // Šířky sloupců se počítají PŘED přidáním přehledu aktivit (aby dlouhý popis nenafoukl sloupce)
+  const colDefs = [14,10,9,9,14,14,10,12,13,30];
   wsData.forEach(row=>{
     row.forEach((cell,ci)=>{
       if(cell==null) return;
@@ -1261,6 +1274,17 @@ function buildWorksheet(year, month){
       if(len > (colDefs[ci]||0)) colDefs[ci] = Math.min(len+2, 80);
     });
   });
+
+  const merges = [
+    {s:{r:0,c:0},e:{r:0,c:9}},
+    {s:{r:1,c:0},e:{r:1,c:9}}
+  ];
+  if(!wsData||wsData.length===0){console.error('wsData empty for',year,month);return XLSX.utils.aoa_to_sheet([[]]);}
+  const ws = XLSX.utils.aoa_to_sheet(wsData);
+  ws['!merges'] = merges;
+
+  // Title and subtitle styles applied in applySheetStyles
+
   ws['!cols'] = colDefs.map(w=>({wch:w}));
   applySheetStyles(ws, rows, 4);
 
